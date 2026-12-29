@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import {
+  cancelBooking,
   checkInBooking,
   createBooking,
   fetchBookings,
   fetchHealth,
+  fetchMonthlyReport,
   fetchRescheduleHistory,
   fetchTrainers,
   rescheduleBooking,
@@ -41,30 +43,61 @@ export default function App() {
   const [rescheduleForm, setRescheduleForm] = useState({ newDate: "", newStartTime: "" });
   const [rescheduleError, setRescheduleError] = useState("");
   const [historyPanel, setHistoryPanel] = useState(null);
+  const [cancelTarget, setCancelTarget] = useState(null);
+  const [cancelBy, setCancelBy] = useState("MEMBER");
+  const [cancelError, setCancelError] = useState("");
+  const [reportMonth, setReportMonth] = useState("2026-12");
+  const [report, setReport] = useState(null);
+  const [reportError, setReportError] = useState("");
 
-  async function refreshList(nextFilters = filters) {
+  async function loadReport(monthValue = reportMonth) {
+    setReportError("");
+    try {
+      const data = await fetchMonthlyReport(monthValue);
+      setReport(data);
+    } catch (err) {
+      setReport(null);
+      setReportError(err.message);
+    }
+  }
+
+  async function refreshList(nextFilters = filters, refreshReportMonth = reportMonth) {
     try {
       const [healthData, bookingsData] = await Promise.all([fetchHealth(), fetchBookings(nextFilters)]);
       setToday(healthData.today);
       setBookings(bookingsData.bookings);
+      if (refreshReportMonth) {
+        await loadReport(refreshReportMonth);
+      }
     } catch (err) {
       setBanner({ type: "err", text: err.message });
     }
   }
 
   useEffect(() => {
-    refreshList();
-    fetchTrainers()
-      .then((data) => {
-        setTrainers(data.trainers);
-        if (data.trainers.length > 0) {
+    (async () => {
+      try {
+        const [healthData, bookingsData, trainersData] = await Promise.all([
+          fetchHealth(),
+          fetchBookings(filters),
+          fetchTrainers(),
+        ]);
+        const initialMonth = healthData.today ? healthData.today.slice(0, 7) : "2026-12";
+        setToday(healthData.today);
+        setBookings(bookingsData.bookings);
+        setTrainers(trainersData.trainers);
+        setReportMonth(initialMonth);
+        if (trainersData.trainers.length > 0) {
           setForm((prev) => {
-            const exists = data.trainers.some((t) => String(t.id) === String(prev.trainerId));
-            return exists ? prev : { ...prev, trainerId: String(data.trainers[0].id) };
+            const exists = trainersData.trainers.some((t) => String(t.id) === String(prev.trainerId));
+            return exists ? prev : { ...prev, trainerId: String(trainersData.trainers[0].id) };
           });
         }
-      })
-      .catch((err) => setBanner({ type: "err", text: err.message }));
+        await loadReport(initialMonth);
+      } catch (err) {
+        setBanner({ type: "err", text: err.message });
+      }
+    })();
   }, []);
 
   async function handleCreate(event) {
@@ -91,6 +124,7 @@ export default function App() {
 
   function openReschedule(booking) {
     setHistoryPanel(null);
+    setCancelTarget(null);
     setRescheduleError("");
     setRescheduleTarget(booking);
     setRescheduleForm({
@@ -120,12 +154,45 @@ export default function App() {
 
   async function handleViewHistory(bookingId) {
     setRescheduleTarget(null);
+    setCancelTarget(null);
     try {
       const data = await fetchRescheduleHistory(bookingId);
       setHistoryPanel({ booking: data.booking, history: data.history });
     } catch (err) {
       setBanner({ type: "err", text: err.message });
     }
+  }
+
+  function openCancel(booking) {
+    setRescheduleTarget(null);
+    setHistoryPanel(null);
+    setCancelError("");
+    setCancelBy("MEMBER");
+    setCancelTarget(booking);
+  }
+
+  async function handleCancelSubmit(event) {
+    event.preventDefault();
+    if (!cancelTarget) return;
+    setCancelError("");
+    try {
+      const data = await cancelBooking(cancelTarget.id, cancelBy);
+      const b = data.booking;
+      setBanner({
+        type: "ok",
+        text: `Đã huỷ buổi #${b.id} (${b.cancelledBy}) — phí phạt: ${money(b.cancelFee)}, hoàn tiền: ${money(b.refundAmount)}`,
+      });
+      setCancelTarget(null);
+      await refreshList();
+    } catch (err) {
+      setCancelError(err.message);
+      setBanner({ type: "err", text: err.message });
+    }
+  }
+
+  function handleReportSubmit(event) {
+    event.preventDefault();
+    loadReport(reportMonth);
   }
 
   function changeFilter(field, value) {
@@ -185,7 +252,7 @@ export default function App() {
         <table>
           <thead>
             <tr>
-              <th>ID</th><th>Huấn luyện viên</th><th>Loại</th><th>Học viên</th><th>Ngày</th><th>Giờ</th><th>Giá buổi</th><th>Đổi lịch</th><th>Trạng thái</th><th>Thao tác</th>
+              <th>ID</th><th>Huấn luyện viên</th><th>Loại</th><th>Học viên</th><th>Ngày</th><th>Giờ</th><th>Giá buổi</th><th>Đổi lịch</th><th>Trạng thái</th><th>Huỷ / Hoàn</th><th>Thao tác</th>
             </tr>
           </thead>
           <tbody>
@@ -204,6 +271,11 @@ export default function App() {
                     : "0"}
                 </td>
                 <td>{STATUS_LABELS[booking.status] || booking.status}</td>
+                <td>
+                  {booking.status === "CANCELLED"
+                    ? `${booking.cancelledBy} · Phạt ${money(booking.cancelFee)} · Hoàn ${money(booking.refundAmount)}`
+                    : "—"}
+                </td>
                 <td className="actions">
                   {booking.status === "BOOKED" && (
                     <>
@@ -212,6 +284,9 @@ export default function App() {
                       </button>
                       <button type="button" className="small secondary" onClick={() => openReschedule(booking)}>
                         Đổi lịch
+                      </button>
+                      <button type="button" className="small danger" onClick={() => openCancel(booking)}>
+                        Huỷ
                       </button>
                     </>
                   )}
@@ -224,6 +299,84 @@ export default function App() {
           </tbody>
         </table>
       </div>
+
+      <div className="card">
+        <h3>Báo cáo theo tháng</h3>
+        <form className="filter-row" onSubmit={handleReportSubmit}>
+          <input
+            type="month"
+            value={reportMonth}
+            onChange={(e) => setReportMonth(e.target.value)}
+          />
+          <button type="submit">Xem báo cáo</button>
+        </form>
+        {reportError && <div className="banner err">{reportError}</div>}
+        {report && (
+          <table>
+            <thead>
+              <tr>
+                <th>Loại lớp</th><th>Số buổi đã tập</th><th>Số buổi bị huỷ</th><th>Doanh thu</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.categories.map((row) => (
+                <tr key={row.category}>
+                  <td>{CATEGORY_LABELS[row.category] || row.category}</td>
+                  <td>{row.checkedInCount}</td>
+                  <td>{row.cancelledCount}</td>
+                  <td>{money(row.revenue)}</td>
+                </tr>
+              ))}
+              <tr className="summary-row">
+                <td>Tổng cộng ({report.month})</td>
+                <td>{report.totalCheckedIn}</td>
+                <td>{report.totalCancelled}</td>
+                <td>{money(report.totalRevenue)}</td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {cancelTarget && (
+        <div className="modal-backdrop" onClick={() => setCancelTarget(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <h3>
+                Huỷ buổi #{cancelTarget.id} — {cancelTarget.memberName}
+              </h3>
+              <button type="button" className="small secondary" onClick={() => setCancelTarget(null)}>
+                Đóng
+              </button>
+            </div>
+            <div className="meta">
+              Ngày tập: {cancelTarget.sessionDate} lúc {cancelTarget.startTime} · Giá buổi: {money(cancelTarget.price)}
+              {cancelTarget.rescheduleFee > 0 ? ` · Phí đổi lịch đã trả: ${money(cancelTarget.rescheduleFee)}` : ""}
+            </div>
+            {today !== "..." && cancelTarget.sessionDate < today && (
+              <div className="banner err">
+                Buổi đã qua ngày tập (vắng mặt): nếu MEMBER huỷ sẽ phạt 100% ({money(cancelTarget.price)}) và hoàn 0 VND; nếu GYM huỷ sẽ miễn phạt và hoàn đủ.
+              </div>
+            )}
+            {cancelError && <div className="banner err">{cancelError}</div>}
+            <form className="modal-form" onSubmit={handleCancelSubmit}>
+              <label>
+                Bên huỷ
+                <select value={cancelBy} onChange={(e) => setCancelBy(e.target.value)}>
+                  <option value="MEMBER">Học viên huỷ (MEMBER)</option>
+                  <option value="GYM">Phòng tập huỷ (GYM)</option>
+                </select>
+              </label>
+              <div className="modal-actions">
+                <button type="button" className="secondary" onClick={() => setCancelTarget(null)}>
+                  Đóng
+                </button>
+                <button type="submit" className="danger">Xác nhận huỷ buổi</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {rescheduleTarget && (
         <div className="modal-backdrop" onClick={() => setRescheduleTarget(null)}>

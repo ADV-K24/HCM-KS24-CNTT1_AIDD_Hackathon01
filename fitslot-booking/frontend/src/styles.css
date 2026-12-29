@@ -89,3 +89,7 @@ th { background: #f1f5f9; }
   gap: 8px;
   margin-top: 4px;
 }
+.summary-row td {
+  font-weight: 700;
+  background: #f8fafc;
+}

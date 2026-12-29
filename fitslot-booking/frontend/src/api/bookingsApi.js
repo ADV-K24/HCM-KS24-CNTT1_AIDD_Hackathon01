@@ -53,3 +53,19 @@ export async function rescheduleBooking(bookingId, payload) {
 export async function fetchRescheduleHistory(bookingId) {
   return parseResponse(await fetch(`/api/bookings/${bookingId}/reschedule-history`));
 }
+
+export async function cancelBooking(bookingId, cancelledBy) {
+  return parseResponse(
+    await fetch(`/api/bookings/${bookingId}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cancelledBy }),
+    })
+  );
+}
+
+export async function fetchMonthlyReport(month) {
+  const params = new URLSearchParams();
+  if (month) params.set("month", month);
+  return parseResponse(await fetch(`/api/reports/monthly?${params.toString()}`));
+}

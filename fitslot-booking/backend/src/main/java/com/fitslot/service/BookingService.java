@@ -1,11 +1,15 @@
 package com.fitslot.service;
 
+import com.fitslot.dto.CancelBookingRequest;
 import com.fitslot.dto.CreateBookingRequest;
+import com.fitslot.dto.MonthlyCategoryReport;
+import com.fitslot.dto.MonthlyReportResponse;
 import com.fitslot.dto.RescheduleBookingRequest;
 import com.fitslot.dto.RescheduleBookingResponse;
 import com.fitslot.exception.ApiException;
 import com.fitslot.model.Booking;
 import com.fitslot.model.BookingStatus;
+import com.fitslot.model.CancelledBy;
 import com.fitslot.model.ClassCategory;
 import com.fitslot.model.RescheduleHistory;
 import com.fitslot.model.Trainer;
@@ -14,7 +18,11 @@ import com.fitslot.repository.RescheduleHistoryRepository;
 import com.fitslot.repository.TrainerRepository;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
@@ -221,6 +229,118 @@ public class BookingService {
 
     List<RescheduleHistory> history = rescheduleHistoryRepository.findByBookingIdOrderByIdAsc(bookingId);
     return new RescheduleBookingResponse(saved, fee, history);
+  }
+
+  public Booking cancelBooking(Long bookingId, CancelBookingRequest request) {
+    Booking booking = findBookingOrThrow(bookingId);
+    if (booking.getStatus() != BookingStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED sessions can be cancelled");
+    }
+
+    String rawCancelledBy = request != null ? request.getCancelledBy() : null;
+    if (rawCancelledBy == null || rawCancelledBy.isBlank()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "cancelledBy is required and must be MEMBER or GYM");
+    }
+    CancelledBy cancelledBy;
+    try {
+      cancelledBy = CancelledBy.valueOf(rawCancelledBy);
+    } catch (IllegalArgumentException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "cancelledBy must be MEMBER or GYM");
+    }
+
+    LocalDate today = getToday();
+    long daysBefore = ChronoUnit.DAYS.between(today, booking.getSessionDate());
+
+    int cancelFee;
+    int refundAmount;
+    if (cancelledBy == CancelledBy.GYM) {
+      cancelFee = 0;
+      refundAmount = booking.getPrice() + booking.getRescheduleFee();
+    } else {
+      if (daysBefore >= 3) {
+        cancelFee = 0;
+        refundAmount = booking.getPrice();
+      } else if (daysBefore >= 1) {
+        cancelFee = roundPercentFee(booking.getPrice(), 30);
+        refundAmount = booking.getPrice() - cancelFee;
+      } else if (daysBefore == 0) {
+        cancelFee = roundPercentFee(booking.getPrice(), 50);
+        refundAmount = booking.getPrice() - cancelFee;
+      } else {
+        // Past-date BOOKED session (member no-show): 100% penalty, 0 refund.
+        cancelFee = booking.getPrice();
+        refundAmount = 0;
+      }
+    }
+
+    booking.setStatus(BookingStatus.CANCELLED);
+    booking.setCancelledBy(cancelledBy);
+    booking.setCancelledDate(today);
+    booking.setCancelFee(cancelFee);
+    booking.setRefundAmount(refundAmount);
+    return bookingRepository.save(booking);
+  }
+
+  public YearMonth parseStrictMonth(String rawMonth) {
+    if (rawMonth == null || !rawMonth.matches("^\\d{4}-\\d{2}$")) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "month must be a valid YYYY-MM value");
+    }
+    try {
+      return YearMonth.parse(rawMonth);
+    } catch (DateTimeParseException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "month is not a valid calendar month");
+    }
+  }
+
+  public MonthlyReportResponse getMonthlyReport(String rawMonth) {
+    YearMonth yearMonth = parseStrictMonth(rawMonth);
+    LocalDate start = yearMonth.atDay(1);
+    LocalDate end = yearMonth.atEndOfMonth();
+
+    Map<ClassCategory, int[]> counts = new EnumMap<>(ClassCategory.class);
+    Map<ClassCategory, Long> revenues = new EnumMap<>(ClassCategory.class);
+    for (ClassCategory category : ClassCategory.values()) {
+      counts.put(category, new int[] {0, 0}); // [checkedInCount, cancelledCount]
+      revenues.put(category, 0L);
+    }
+
+    List<Booking> bookings = bookingRepository.findBySessionDateBetween(start, end);
+    for (Booking booking : bookings) {
+      BookingStatus status = booking.getStatus();
+      if (status != BookingStatus.CHECKED_IN && status != BookingStatus.CANCELLED) {
+        continue;
+      }
+      ClassCategory category = booking.getTrainer().getCategory();
+      int[] catCounts = counts.get(category);
+      if (status == BookingStatus.CHECKED_IN) {
+        catCounts[0]++;
+      } else {
+        catCounts[1]++;
+      }
+      long sessionRevenue = (long) booking.getPrice() + booking.getRescheduleFee() - booking.getRefundAmount();
+      revenues.put(category, revenues.get(category) + sessionRevenue);
+    }
+
+    List<MonthlyCategoryReport> categoryReports = new ArrayList<>();
+    int totalCheckedIn = 0;
+    int totalCancelled = 0;
+    long totalRevenue = 0L;
+    for (ClassCategory category : ClassCategory.values()) {
+      int checkedIn = counts.get(category)[0];
+      int cancelled = counts.get(category)[1];
+      long revenue = revenues.get(category);
+      categoryReports.add(new MonthlyCategoryReport(category, checkedIn, cancelled, revenue));
+      totalCheckedIn += checkedIn;
+      totalCancelled += cancelled;
+      totalRevenue += revenue;
+    }
+
+    return new MonthlyReportResponse(
+        yearMonth.toString(),
+        categoryReports,
+        totalCheckedIn,
+        totalCancelled,
+        totalRevenue);
   }
 
   private boolean trainerIsBusy(Trainer trainer, LocalDate date, LocalTime start) {
